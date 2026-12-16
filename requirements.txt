@@ -1,0 +1,2 @@
+# Zero external runtime dependencies: egress-policy-firewall uses only the Python 3.10+ standard library
+# (ipaddress, dataclasses, enum, hashlib, json, re, threading, time, argparse, unittest).
