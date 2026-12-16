@@ -30,7 +30,7 @@ Every outbound packet is evaluated strictly top-to-bottom across five tiers (`eg
 | **Tier 2** | **Platform Deny Floor** | Non-overridable deny floor blocking cloud instance metadata (`169.254.169.254/32`, `fd00:ec2::254/128`), link-local (`169.254.0.0/16`, `fe80::/10`), loopback (`127.0.0.0/8`, `::1/128`), RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), RFC 4193 IPv6 ULA (`fc00::/7`), reserved/multicast ranges, IPv4-embedded IPv6 transition addresses (`::ffff:0:0/96`, 6to4, Teredo), and configured public DoH resolver IPs on port `443`. |
 | **Tier 3** | **Platform Allow Floor** | Operator-defined cluster-essential endpoints (such as the sandbox policy DNS proxy `100.64.0.53:53` and telemetry gateway `100.64.0.10:443`) so sandbox policies cannot sever control-plane plumbing. |
 | **Tier 4** | **Per-Sandbox `networkPolicy`** | Tenant CIDR, port, exact domain (`api.github.com`), and wildcard subdomain (`*.example.com`) rules. Within Tier 4, **`deny` strictly beats `allow`** regardless of declaration order. Domain allows unlock packets only when backed by an active DNS-coupled bounded-TTL IP grant scoped to the rule's permitted ports and protocols. |
-| **Tier 5** | **Sandbox `defaultAction`** | Fail-closed `DENY` by default. Malformed IPs, invalid ports/protocols, un-leased raw public IP connects, expired DNS leases, and internal evaluator exceptions all fail closed to `DENY`. |
+| **Tier 5** | **Sandbox `defaultAction`** | Unmatched traffic follows `defaultAction`, which defaults to `DENY`. This includes public IPs without a matching rule or active DNS lease. Malformed inputs and internal evaluator exceptions fail closed. |
 
 ### 2. DNS-Coupled Bounded-Lease IP Grant Table & Rebinding Defense
 
@@ -42,7 +42,7 @@ Every outbound packet is evaluated strictly top-to-bottom across five tiers (`eg
 
 ### 3. Transactional Hot-Reload & Deterministic `nftables` Compilation
 
-- `validate_sandbox_policy()` and `compile_policy()` (`egress_firewall/compiler.py`) validate candidate JSON/dict overlays (strict CIDR prefixes via `ipaddress.ip_network`, port ranges `1..65535`, domain syntax, unknown-field rejection, and `defaultAction`) into an immutable `PolicyAST` with SHA-256 fingerprinting and Tier 1–2 dominance warnings.
+- `validate_sandbox_policy()` (`egress_firewall/policy.py`) and `compile_policy()` (`egress_firewall/compiler.py`) validate candidate JSON/dict overlays (strict CIDR prefixes via `ipaddress.ip_network`, port ranges `1..65535`, domain syntax, unknown-field rejection, and `defaultAction`) into an immutable `PolicyAST` with SHA-256 fingerprinting and Tier 1–2 dominance warnings.
 - `render_nftables_ruleset()` compiles the `PolicyAST` and active leases into a deterministic `table inet sandbox_egress` ruleset with `ipaddress.collapse_addresses` interval sets and dynamic `flags dynamic, timeout` lease sets.
 - `EgressPolicyEngine.hot_reload()` compiles candidate overlays off-path first: if validation fails on any rule, it raises `PolicyValidationError` while preserving the active policy snapshot intact with **zero fail-open window**. When a valid reload removes or denies a previously allowed domain, orphaned dynamic IP leases for that domain are revoked inside the same atomic swap transaction.
 
@@ -50,30 +50,7 @@ Every outbound packet is evaluated strictly top-to-bottom across five tiers (`eg
 
 ## Architecture Diagram
 
-```mermaid
-flowchart TD
-    DNSReq["Sandbox Outbound DNS Query (A / AAAA)"] --> DNSProxy["DNSLeaseProxy (Domain Policy + Tier-2 Rebinding Guard)"]
-    DNSProxy -->|"Denied or Rebinding IP (169.254.169.254 / RFC1918)"| DNSReject["REFUSED / NXDOMAIN + Zero Grants"]
-    DNSProxy -->|"Allowed Public A/AAAA RRset"| GrantTable["Bounded-Lease IP Grant Table (clock + TTL <= max_lease_seconds)"]
-
-    PktReq["Sandbox Outbound TCP / UDP Packet"] --> T1["Tier 1: Port Cap & Anti-Bypass (Block Port 853 DoT, Non-TCP/UDP, Port > Ceiling)"]
-    T1 -->|"Blocked"| AuditDeny["DENY Verdict + Structured Audit Log"]
-    T1 -->|"Pass"| T2["Tier 2: Platform Deny Floor (RFC1918, Loopback, Link-Local, IMDS, DoH :443)"]
-    T2 -->|"Blocked (Non-Overridable)"| AuditDeny
-    T2 -->|"Pass"| T3["Tier 3: Platform Allow Floor (Cluster DNS Proxy & Telemetry)"]
-    T3 -->|"Matched"| AuditAllow["ALLOW Verdict + Structured Audit Log"]
-    T3 -->|"Pass"| T4Deny["Tier 4a: Sandbox Explicit DENY Rules (Port / CIDR / Domain)"]
-    T4Deny -->|"Matched (Deny Beats Allow)"| AuditDeny
-    T4Deny -->|"Pass"| T4Allow["Tier 4b: Static CIDR ALLOW + Scoped Active DNS Lease Lookup"]
-    GrantTable -.->|"Active Non-Expired Lease"| T4Allow
-    T4Allow -->|"Matched"| AuditAllow
-    T4Allow -->|"No Lease / Expired"| T5["Tier 5: Sandbox defaultAction (Fail-Closed DENY)"]
-    T5 -->|"Default DENY"| AuditDeny
-
-    HotReload["Candidate JSON / Dict Policy Overlay"] --> Compiler["Dry-Run Validator & PolicyAST Compiler"]
-    Compiler -->|"Validation Error"| Rollback["Atomic Reject (Active Snapshot Preserved)"]
-    Compiler -->|"Validated Snapshot"| NftOut["Deterministic nftables Ruleset (table inet sandbox_egress)"]
-```
+![DNS grants, ordered packet checks and validated updates control sandbox egress.](docs/architecture.svg)
 
 ---
 
