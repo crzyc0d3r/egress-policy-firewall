@@ -1147,12 +1147,42 @@ class EgressPolicyEngine:
         return compiled
 
     def _prune_unauthorized_leases(self, policy: SandboxPolicy) -> int:
-        """Revoke active dynamic IP leases whose domains are no longer allowed by `policy`."""
-        def is_domain_still_permitted(domain: str) -> bool:
-            decision = self._evaluate_domain_against_policy(domain, policy)
-            return decision.action == Action.ALLOW
+        """Revoke denied domain leases and rescope surviving leases to the active policy."""
+        from .dns_lease import IPLease, _combine_rule_scope
 
-        return self._grant_table.revoke_where(lambda lease: not is_domain_still_permitted(lease.domain))
+        def reconcile_lease(lease: IPLease) -> Optional[IPLease]:
+            decision = self._evaluate_domain_against_policy(lease.domain, policy)
+            if decision.action != Action.ALLOW:
+                return None
+            allowed_protocols, allowed_ports = _combine_rule_scope(decision.matching_allow_rules)
+            exact_scopes = (
+                tuple((r.protocols, r.port_ranges) for r in decision.matching_allow_rules)
+                if decision.matching_allow_rules
+                else ((allowed_protocols, allowed_ports),)
+            )
+            if (
+                lease.rule_id == decision.rule_id
+                and lease.protocols == allowed_protocols
+                and lease.port_ranges == allowed_ports
+                and lease.transport_scopes == exact_scopes
+            ):
+                return lease
+            return IPLease(
+                ip=lease.ip,
+                domain=lease.domain,
+                rule_id=decision.rule_id,
+                granted_at=lease.granted_at,
+                ttl_seconds=lease.ttl_seconds,
+                expires_at=lease.expires_at,
+                max_expires_at=lease.max_expires_at,
+                protocols=allowed_protocols,
+                port_ranges=allowed_ports,
+                transport_scopes=exact_scopes,
+                refresh_count=lease.refresh_count,
+            )
+
+        revoked_count, _ = self._grant_table.rescope_where(reconcile_lease)
+        return revoked_count
 
     def _evaluate_domain_against_policy(self, normalized_domain: str, policy: SandboxPolicy) -> DomainDecision:
         for deny_rule in policy.domain_deny_rules:
@@ -1432,7 +1462,7 @@ class EgressPolicyEngine:
                 if allow_rule.matches_domain(lease.domain) and allow_rule.matches_transport(dst_port, proto_norm):
                     lease_state = "active"
                     if refresh_lease:
-                        refreshed = self._grant_table.refresh_lease(ip_obj, domain=lease.domain, now=now)
+                        refreshed = self._grant_table.refresh_lease(lease.ip, domain=lease.domain, now=now)
                         if refreshed is not None:
                             lease = refreshed
                             lease_state = "refreshed"

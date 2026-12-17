@@ -66,6 +66,56 @@ Every outbound packet is evaluated strictly top-to-bottom across five tiers (`eg
 | `egress_firewall/__main__.py` | Module execution entrypoint enabling `python -m egress_firewall`. |
 | `tests/__init__.py` | Unit test package marker. |
 | `tests/test_firewall.py` | `unittest` suite verifying Tier 1–2 non-overridable precedence, DoT/DoH & DNS-rebinding blocks, bounded-TTL lease expiry & refresh bounds, atomic hot-reload rollback, and `nftables` compilation. |
+| `tests/test_use_cases.py` | Unit, invariant, baseline-differentiation, defensive-copy isolation, edge-case validation, `PYTHONHASHSEED` determinism, and benchmark harness tests across all practical use cases. |
+| `use_cases/__init__.py` | Public registry and unified runner (`run_all_use_cases`) for the three offline practical use cases. |
+| `use_cases/__main__.py` | CLI entrypoint (`python -m use_cases [--json] [--seed N]`) executing all practical use cases offline. |
+| `use_cases/_common.py` | Strict input validation (booleans, non-finite floats, duplicates, whitespace) and deep defensive copying helpers. |
+| `use_cases/ci_build_runner_containment.py` | Multi-stage CI/CD build runner supply-chain containment (`fetch-deps` to `hermetic-test`) with CDN rotation, split-RRset rebinding defense, DoT/DoH blocking, and static boot-time IP allowlist baseline comparison. |
+| `use_cases/multi_tenant_policy_rollout.py` | Multi-tenant sandbox fleet GitOps rollout controller exercising canary dry-runs, atomic rollback on malformed overlays, Tier 1–2 shadow advisories, lease revocation/rescoping, and `nftables` verification. |
+| `use_cases/long_lived_session_lease_governor.py` | Discrete-event streaming agent session governor exercising bounded lease refresh, hard ceiling expiry, mid-session DNS rebinding detection on re-resolution, and multi-rule transport scope isolation. |
+| `benchmarks/__init__.py` | Offline benchmark package export (`run_benchmarks`). |
+| `benchmarks/bench_use_cases.py` | Wall-clock (`time.perf_counter`) latency/throughput, isolated `tracemalloc` peak memory, multi-scale, and baseline comparison harness (`python -m benchmarks.bench_use_cases`). |
+
+---
+
+## Practical Use Cases
+
+Three standalone offline workflows under `use_cases/` exercise `EgressPolicyEngine`, `DNSLeaseProxy`, `IPGrantTable`, `ManualClock`, `compile_policy`, and `verify_nftables_structure` on realistic sandbox security workloads:
+
+1. **CI/CD Build Runner Supply-Chain Egress Containment (`use_cases/ci_build_runner_containment.py`)**:
+   Enforces five-tier fail-closed egress across `fetch-deps` and `hermetic-test` build stages. Exercises dual-stack IPv4/IPv6 registry resolution, mid-build CDN IP rotation, split-RRset DNS rebinding rejection (`tier2-deny-dns-rebinding` with zero partial grants), IPv4/IPv4-mapped/6to4 IMDS SSRF and DoT/DoH blocking despite untrusted PR policy overrides, and atomic `hot_reload()` lease revocation upon entering `hermetic-test` while keeping Tier-3 cluster telemetry reachable. Compared against a boot-time static IP allowlist baseline (`run_static_allowlist_baseline`).
+2. **Multi-Tenant Sandbox Fleet Policy Rollout & Drift Auditor (`use_cases/multi_tenant_policy_rollout.py`)**:
+   Audits GitOps v2 policy rollouts across a fleet of isolated agent sandboxes (`finance`, `research`, `code-review`, `support`) with live DNS leases. Runs off-path `dry_run_reload()`, transactional `hot_reload()` with atomic rollback on malformed overlays, Tier 1–2 shadow-rule advisory accounting, automatic revocation of removed-domain leases and transport rescoping of narrowed-port leases in both packet verdicts and compiled `nftables` sets, and post-rollout security probes. Compared against a non-transactional sequential rule-overwrite baseline (`run_naive_rollout_baseline`).
+3. **Long-Lived Agent Streaming Session Lease Governor & Rebinding Watchdog (`use_cases/long_lived_session_lease_governor.py`)**:
+   Drives concurrent persistent agent flows (LLM HTTPS gateway, IPv6 wide-port-range gRPC vector stream, dual-rule `tcp/443` + `udp/8125` metrics collector, and a partner webhook hijacked mid-session) over a deterministic `ManualClock` timeline. Verifies active-connection lease refresh up to `max_lease_seconds`, mandatory re-resolution on ceiling expiry catching mid-session DNS rebinding while cleanly recovering rotated public endpoints, and zero cross-protocol leakage (`tcp/8125`, `udp/443`) in runtime checks and `nftables`. Compared against an unbounded-cache flat-scope baseline (`run_unbounded_cache_baseline`).
+
+Run all three practical use cases offline:
+
+```bash
+python -m use_cases
+python -m use_cases --json --seed 42
+```
+
+---
+
+## Benchmarks
+
+Run the deterministic offline benchmark suite (wall-clock latency via `time.perf_counter()` with fixture setup excluded from timed loops, peak memory measured in an isolated `tracemalloc` pass, symmetric baseline timings, and multi-scale checks):
+
+```bash
+python -m benchmarks.bench_use_cases
+python -m benchmarks.bench_use_cases --json --runs 20 --seed 42
+```
+
+Measured locally on Windows (Python 3.13, stdlib-only, `--runs 20 --seed 42`, deterministic quality metrics verified invariant across `PYTHONHASHSEED`):
+
+| Use Case | Workload | Mean (ms) | P50 (ms) | P95 (ms) | Ops/s | Peak Mem (KiB) | Baseline Mean (ms) | Deterministic Security Outcome vs. Baseline |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `ci_build_runner_containment` | 25 events (scaled: 105 events = 7.86 ms) | 2.65 | 2.54 | 3.22 | 376.8 | 79.8 | 1.81 | 13/13 attacks blocked vs. 5/13 static baseline; 0 vs. 1 CDN-rotation false blocks; 4 leases revoked on hermetic transition |
+| `multi_tenant_policy_rollout` | 8 tenants (scaled: 24 tenants = 30.44 ms) | 11.39 | 9.95 | 15.48 | 87.8 | 156.8 | 3.55 | 0 vs. 12 fail-open incidents (4 stale-lease leaks prevented); 2/2 malformed rollouts rolled back atomically; 4/4 leases rescoped cleanly |
+| `long_lived_session_lease_governor` | 180s / 110 pkts (scaled: 540s / 314 pkts = 13.62 ms) | 6.31 | 5.85 | 9.10 | 158.5 | 101.4 | 0.63 | 100% clean continuity (52/52); 0 vs. 7 post-hijack packet leaks; 0 vs. 26 cross-protocol leaks; 0 `nftables` scope leaks |
+
+*Note: Wall-clock latency varies with CPU load and platform, while `quality_metrics` are strictly deterministic for a given `--seed`.*
 
 ---
 

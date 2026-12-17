@@ -588,10 +588,13 @@ def render_nftables_ruleset(
         ]
     )
     if ast.tier1.reachable_ports is not None:
-        reach_expr = _format_port_expr(ast.tier1.reachable_ports)
-        lines.append(
-            f'        th dport != {reach_expr} counter drop comment "tier1-deny-unreachable-port"'
-        )
+        if not ast.tier1.reachable_ports:
+            lines.append('        counter drop comment "tier1-deny-unreachable-port"')
+        else:
+            reach_expr = _format_port_expr(ast.tier1.reachable_ports)
+            lines.append(
+                f'        th dport != {reach_expr} counter drop comment "tier1-deny-unreachable-port"'
+            )
     lines.extend(["    }", ""])
 
     # Chain 2: Tier 2 Platform Deny Floor

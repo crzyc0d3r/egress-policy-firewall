@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import ipaddress
+import math
 import threading
 import time
 from typing import Callable, Iterable, Optional, Sequence, TYPE_CHECKING, Union
@@ -44,14 +45,21 @@ if TYPE_CHECKING:
     from .policy import EgressPolicyEngine
 
 
+def _validate_finite_number(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return float(value)
+
+
 class ManualClock:
     """Thread-safe deterministic monotonic clock for testing and simulation."""
 
     def __init__(self, initial: float = 0.0) -> None:
-        if initial < 0:
+        init_val = _validate_finite_number(initial, "Initial clock value")
+        if init_val < 0:
             raise ValueError("Initial clock value must be non-negative")
         self._lock = threading.RLock()
-        self._now = float(initial)
+        self._now = init_val
 
     def now(self) -> float:
         with self._lock:
@@ -61,19 +69,21 @@ class ManualClock:
         return self.now()
 
     def advance(self, seconds: float) -> float:
-        if seconds < 0:
+        delta = _validate_finite_number(seconds, "Clock advance delta")
+        if delta < 0:
             raise ValueError(f"Cannot advance monotonic clock backwards by {seconds}s")
         with self._lock:
-            self._now += float(seconds)
+            self._now += delta
             return self._now
 
     def set(self, timestamp: float) -> float:
+        ts = _validate_finite_number(timestamp, "Clock timestamp")
         with self._lock:
-            if timestamp < self._now:
+            if ts < self._now:
                 raise ValueError(
                     f"Cannot rewind monotonic clock from {self._now}s to {timestamp}s"
                 )
-            self._now = float(timestamp)
+            self._now = ts
             return self._now
 
 
@@ -168,14 +178,16 @@ class IPGrantTable:
         min_lease_seconds: float = 1.0,
         max_lease_seconds: float = 300.0,
     ) -> None:
-        if min_lease_seconds <= 0:
+        min_val = _validate_finite_number(min_lease_seconds, "min_lease_seconds")
+        max_val = _validate_finite_number(max_lease_seconds, "max_lease_seconds")
+        if min_val <= 0:
             raise ValueError("min_lease_seconds must be > 0")
-        if max_lease_seconds < min_lease_seconds:
+        if max_val < min_val:
             raise ValueError("max_lease_seconds must be >= min_lease_seconds")
         self._lock = threading.RLock()
         self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
-        self._min_lease_seconds = float(min_lease_seconds)
-        self._max_lease_seconds = float(max_lease_seconds)
+        self._min_lease_seconds = min_val
+        self._max_lease_seconds = max_val
         self._leases: dict[tuple[IPAddress, str], IPLease] = {}
 
     @property
@@ -187,7 +199,8 @@ class IPGrantTable:
         return self._max_lease_seconds
 
     def clamp_ttl(self, raw_ttl: float) -> float:
-        return min(max(float(raw_ttl), self._min_lease_seconds), self._max_lease_seconds)
+        val = _validate_finite_number(raw_ttl, "TTL")
+        return min(max(val, self._min_lease_seconds), self._max_lease_seconds)
 
     def grant_batch(
         self,
@@ -280,14 +293,18 @@ class IPGrantTable:
         Expired leases cannot be refreshed and require a fresh DNS policy query.
         """
         target_ip = parse_ip_strict(ip)
+        if isinstance(target_ip, ipaddress.IPv6Address) and target_ip.ipv4_mapped is not None:
+            candidate_ips: tuple[IPAddress, ...] = (target_ip, target_ip.ipv4_mapped)
+        else:
+            candidate_ips = (target_ip,)
         norm_domain = normalize_hostname(domain) if domain is not None else None
-        ts = self._clock() if now is None else float(now)
+        ts = self._clock() if now is None else _validate_finite_number(now, "now")
 
         with self._lock:
             candidates = [
                 key
                 for key, lease in self._leases.items()
-                if key[0] == target_ip
+                if key[0] in candidate_ips
                 and (norm_domain is None or key[1] == norm_domain)
                 and lease.is_active(ts)
             ]
@@ -338,6 +355,28 @@ class IPGrantTable:
             for key in matched_keys:
                 del self._leases[key]
             return len(matched_keys)
+
+    def rescope_where(
+        self,
+        transform: Callable[[IPLease], Optional[IPLease]],
+    ) -> tuple[int, int]:
+        """Atomically revoke (None) or replace leases under the table lock.
+
+        Returns `(revoked_count, updated_count)`.
+        """
+        revoked = 0
+        updated = 0
+        with self._lock:
+            for key in list(self._leases.keys()):
+                current = self._leases[key]
+                replacement = transform(current)
+                if replacement is None:
+                    del self._leases[key]
+                    revoked += 1
+                elif replacement != current:
+                    self._leases[key] = replacement
+                    updated += 1
+        return revoked, updated
 
     def clear(self) -> None:
         with self._lock:
