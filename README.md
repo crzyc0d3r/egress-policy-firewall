@@ -37,8 +37,8 @@ Every outbound packet is evaluated strictly top-to-bottom across five tiers (`eg
 1. Sandboxes resolve hostnames exclusively through `DNSLeaseProxy` (`egress_firewall/dns_lease.py`).
 2. Denied domains receive `REFUSED` (or configurable `NXDOMAIN`) immediately without upstream lookup.
 3. For allowed domains, **every** `A` / `AAAA` record in the upstream RRset is validated against the **Tier-2 Platform Deny Floor** before any grant is committed. If *any* record in a single or split-answer RRset resolves to `169.254.169.254`, `10.0.0.5`, `192.168.1.1`, loopback, or IPv6 ULA/IMDS, the entire response is rejected atomically with **zero IP grants inserted**.
-4. Validated public IPs are atomically inserted into `IPGrantTable` with a bounded expiration (`clock + clamped_ttl`, capped by `max_lease_seconds`) *before* returning the DNS answer.
-5. Active connections can extend live leases via `refresh_lease()`, strictly bounded by `granted_at + max_lease_seconds`. Once expired, leases cannot be revived without re-resolving through the DNS policy proxy.
+4. Before returning the DNS answer, the proxy inserts all validated public IPs into `IPGrantTable` atomically. A lease granted at $`t_0`$ expires at $`t_0 + \mathrm{TTL}_{\mathrm{clamped}}`$. The proxy clamps the TTL between `min_lease_seconds` and `max_lease_seconds`.
+5. Active connections can use `refresh_lease()` to extend a live lease up to $`t_0 + L_{\max}`$, where $`L_{\max}`$ is `max_lease_seconds`. Once expired, leases cannot be revived without re-resolving through the DNS policy proxy.
 
 ### 3. Transactional Hot-Reload & Deterministic `nftables` Compilation
 
